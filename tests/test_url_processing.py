@@ -11,10 +11,16 @@ from urllib.parse import urlparse
 # Add parent directory to path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from unittest.mock import MagicMock, patch
+
+import app as app_module
 from app import (
     remove_tracking_params,
     simplify_known_paths,
     extract_handcrafted_features,
+    decision_to_confidence,
+    predict_with_model,
+    generate_summary,
     SUSPICIOUS_KEYWORDS,
     TRACKERS
 )
@@ -51,6 +57,20 @@ class TestRemoveTrackingParams(unittest.TestCase):
         result = remove_tracking_params(url)
         self.assertNotIn("#", result)
     
+    def test_remove_fragment_only(self):
+        """Test removal of URL fragments when no query params are present."""
+        url = "https://example.com/page#section"
+        result = remove_tracking_params(url)
+        self.assertEqual(result, "https://example.com/page")
+
+    def test_case_insensitive_tracker_removal(self):
+        """Test that tracking parameters are matched case-insensitively."""
+        url = "https://example.com/page?UTM_SOURCE=google&FbClid=abc&keep=1"
+        result = remove_tracking_params(url)
+        self.assertNotIn("UTM_SOURCE", result)
+        self.assertNotIn("FbClid", result)
+        self.assertIn("keep=1", result)
+
     def test_empty_query_string(self):
         """Test handling of URLs without query strings."""
         url = "https://example.com/page"
@@ -83,15 +103,54 @@ class TestSimplifyKnownPaths(unittest.TestCase):
     
     def test_amazon_asin(self):
         """Test simplification of Amazon URLs to just ASIN."""
-        url = "https://www.amazon.com/Laptop-Intel-i7-8GB-RAM/dp/B0123456789?ref=sr_1_1"
+        url = "https://www.amazon.com/Laptop-Intel-i7-8GB-RAM/dp/B012345678?ref=sr_1_1"
         result = simplify_known_paths(url)
-        self.assertIn("B0123456789", result)
+        self.assertEqual(result, "https://www.amazon.com/dp/B012345678")
+
+    def test_amazon_regional_domain(self):
+        """Test simplification of regional Amazon URLs preserves netloc."""
+        url = "https://www.amazon.in/Product-Name/dp/B09G9BL5CP?tag=assoc"
+        result = simplify_known_paths(url)
+        self.assertEqual(result, "https://www.amazon.in/dp/B09G9BL5CP")
+
+    def test_flipkart_product(self):
+        """Test simplification of Flipkart product URLs."""
+        url = "https://www.flipkart.com/sample-phone/p/itm123456?pid=MOB123&lid=LST123"
+        result = simplify_known_paths(url)
+        self.assertEqual(result, "https://www.flipkart.com/sample-phone/p/itm123456")
+
+    def test_youtu_be_with_playlist(self):
+        """Test simplification of youtu.be short links carrying a playlist parameter."""
+        url = "https://youtu.be/dQw4w9WgXcQ?list=PLxyz&si=shareid"
+        result = simplify_known_paths(url)
+        self.assertIn("https://youtube.com/watch?", result)
+        self.assertIn("v=dQw4w9WgXcQ", result)
+        self.assertIn("list=PLxyz", result)
+        self.assertNotIn("si=", result)
     
     def test_instagram_profile(self):
         """Test simplification of Instagram profile URLs."""
         url = "https://www.instagram.com/username/?hl=en"
         result = simplify_known_paths(url)
         self.assertIn("username", result)
+
+    def test_instagram_post_and_reel(self):
+        """Test simplification of Instagram post and reel URLs."""
+        post = simplify_known_paths("https://www.instagram.com/p/ABC123/?utm_source=ig")
+        reel = simplify_known_paths("https://www.instagram.com/reel/XYZ789/?igsh=123")
+        self.assertEqual(post, "https://instagram.com/p/ABC123/")
+        self.assertEqual(reel, "https://instagram.com/reel/XYZ789/")
+
+    def test_instagram_reserved_path_not_treated_as_profile(self):
+        """Reserved Instagram paths like /explore should strip query/fragment normally."""
+        result = simplify_known_paths("https://www.instagram.com/explore?hl=en#top")
+        self.assertEqual(result, "https://www.instagram.com/explore")
+
+    def test_twitter_status_url(self):
+        """Test simplification of X/Twitter status URLs."""
+        url = "https://x.com/user_name/status/1234567890123?s=20"
+        result = simplify_known_paths(url)
+        self.assertEqual(result, "https://twitter.com/user_name/status/1234567890123")
     
     def test_twitter_profile(self):
         """Test simplification of Twitter profile URLs."""
@@ -163,6 +222,69 @@ class TestExtractHandcraftedFeatures(unittest.TestCase):
         
         self.assertEqual(features.shape[0], 3)  # Should have 3 rows
         self.assertEqual(features.shape[1], 5)  # Should have 5 features
+
+    def test_subdomain_counting(self):
+        """Test subdomain counting strips www and counts extra subdomains."""
+        features = extract_handcrafted_features([
+            "https://www.example.com",
+            "https://a.b.example.com/path",
+        ])
+        self.assertEqual(features[0][3], 0)
+        self.assertEqual(features[1][3], 2)
+
+    def test_case_insensitive_suspicious_keyword(self):
+        """Test suspicious keyword matching is case-insensitive."""
+        features = extract_handcrafted_features(["HTTPS://EXAMPLE.COM/LOGIN"])
+        self.assertEqual(features[0][2], 1)
+
+    def test_malformed_url_fallback(self):
+        """Test invalid/non-string inputs fall back cleanly to a zero vector."""
+        features = extract_handcrafted_features([None])
+        self.assertEqual(features.tolist(), [[0, 0, 0, 0, 0]])
+
+
+class TestModelAndSummaryHelpers(unittest.TestCase):
+    """Test confidence scoring, model prediction fallbacks, and summary guards."""
+
+    def test_decision_to_confidence_bounds_and_symmetry(self):
+        self.assertAlmostEqual(decision_to_confidence(0.0), 50.0)
+        self.assertAlmostEqual(decision_to_confidence(2.5), decision_to_confidence(-2.5))
+        self.assertGreater(decision_to_confidence(5.0), 99.0)
+        self.assertLessEqual(decision_to_confidence(100.0), 100.0)
+
+    def test_predict_with_model_when_uninitialized(self):
+        with patch.object(app_module, "classifier", None):
+            label, confidence = predict_with_model("https://example.com")
+        self.assertEqual((label, confidence), ("Unknown", 0.0))
+
+    def test_predict_with_model_handles_exception(self):
+        broken_clf = MagicMock()
+        broken_clf.predict.side_effect = RuntimeError("model failure")
+        with patch.object(app_module, "classifier", broken_clf):
+            label, confidence = predict_with_model("https://example.com")
+        self.assertEqual((label, confidence), ("Unknown", 0.0))
+
+    def test_generate_summary_disabled_or_unreachable(self):
+        with patch.object(app_module, "ENABLE_SUMMARY", False):
+            self.assertIn("disabled", generate_summary("https://example.com", True).lower())
+
+        with (
+            patch.object(app_module, "ENABLE_SUMMARY", True),
+            patch.object(app_module, "GENAI_API_KEY", "fake-key"),
+        ):
+            self.assertEqual(generate_summary("https://example.com", False), "Site is not available")
+            self.assertEqual(
+                generate_summary("https://www.youtube.com/watch?v=123", True),
+                "YouTube page cannot be summarized",
+            )
+            self.assertEqual(
+                generate_summary("https://instagram.com/p/abc/", True),
+                "Instagram page cannot be summarized",
+            )
+            self.assertEqual(
+                generate_summary("https://x.com/user", True),
+                "Twitter page cannot be summarized",
+            )
 
 
 class TestTrackerConstant(unittest.TestCase):
